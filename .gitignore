@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# Bot runtime
+bot/.env
+bot/state.json
+bot/state.json.tmp
+
+# Companion
+companion/config.json
+
+# Editors
+.vscode/
+.idea/
+*.swp
+.DS_Store
