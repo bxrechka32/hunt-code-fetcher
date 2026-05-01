@@ -1,0 +1,24 @@
+# Discord bot token
+DISCORD_TOKEN=MTQ5OTc5Nzg0NTEwMjk1MjUzOA.GhGybc.2d3CwrEwhbllnPj97MraVMOKyUsRYcF4QcUlyQ
+
+# Guild (server) ID
+GUILD_ID=1143985533861765211
+
+# The "hub" voice channel
+HUB_CHANNEL_ID=1499791746064715967
+
+# Category for lobby channels (empty = same as hub)
+CATEGORY_ID=
+
+# HTTP API settings
+API_HOST=0.0.0.0
+API_PORT=25396
+
+# Public URL for companion app
+PUBLIC_API_URL=http://d22.aurorix.net:25396
+
+# Lobby name template
+LOBBY_NAME_TEMPLATE=└{nick}
+
+# Grace period for empty lobby
+EMPTY_GRACE_SECONDS=2

@@ -28,15 +28,41 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 log = logging.getLogger("huntbot")
 
 
-DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
-GUILD_ID = int(os.environ["GUILD_ID"])
-HUB_CHANNEL_ID = int(os.environ["HUB_CHANNEL_ID"])
-CATEGORY_ID = int(os.environ["CATEGORY_ID"]) if os.environ.get("CATEGORY_ID") else None
+def _require(name: str) -> str:
+    val = os.environ.get(name, "").strip()
+    if not val or val.lower().startswith("your_"):
+        raise SystemExit(
+            f"[config] {name} is not set. Open bot/.env and fill it in.\n"
+            "  - DISCORD_TOKEN: from https://discord.com/developers/applications -> your app -> Bot -> Reset Token\n"
+            "  - GUILD_ID: enable Developer Mode in Discord (Settings -> Advanced),\n"
+            "    then right-click your server icon -> Copy Server ID\n"
+            "  - HUB_CHANNEL_ID: right-click the voice channel -> Copy Channel ID"
+        )
+    return val
+
+
+def _require_int(name: str) -> int:
+    raw = _require(name)
+    try:
+        return int(raw)
+    except ValueError:
+        raise SystemExit(f"[config] {name} must be an integer, got: {raw!r}")
+
+
+DISCORD_TOKEN = _require("DISCORD_TOKEN")
+GUILD_ID = _require_int("GUILD_ID")
+HUB_CHANNEL_ID = _require_int("HUB_CHANNEL_ID")
+CATEGORY_ID = int(os.environ["CATEGORY_ID"]) if os.environ.get("CATEGORY_ID", "").strip() else None
 API_HOST = os.environ.get("API_HOST", "0.0.0.0")
 API_PORT = int(os.environ.get("API_PORT", "8765"))
 PUBLIC_API_URL = os.environ.get("PUBLIC_API_URL", f"http://127.0.0.1:{API_PORT}")
-LOBBY_NAME_TEMPLATE = os.environ.get("LOBBY_NAME_TEMPLATE", "Лобби ({nick})")
 EMPTY_GRACE_SECONDS = int(os.environ.get("EMPTY_GRACE_SECONDS", "15"))
+# ─── НАСТРОЙКИ КАНАЛОВ ──────────────────────────────
+HUB_CHANNEL_NAME = "├🎪 Создать лобби Hunt "
+LOBBY_NAME_TEMPLATE = os.environ.get("LOBBY_NAME_TEMPLATE", "🎯 Лобби ({nick})")
+LOBBY_STATUS_TEMPLATE = "🔑 Код: {code}"
+MAX_MEMBERS = 3
+BITRATE = 96000
 
 CODE_RE = re.compile(r"^\d{4,8}$")
 STORAGE = Storage(os.path.join(os.path.dirname(__file__), "state.json"))
@@ -49,9 +75,8 @@ _pending_delete: dict[int, asyncio.Task] = {}
 intents = discord.Intents.default()
 intents.guilds = True
 intents.voice_states = True
-intents.members = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 
 
 # ---------- Discord helpers ----------
@@ -73,11 +98,47 @@ async def _set_voice_status(channel_id: int, status: str) -> bool:
 
 
 def _lobby_name(member: discord.Member) -> str:
-    nick = member.display_name
-    name = LOBBY_NAME_TEMPLATE.format(nick=nick)
-    return name[:100]  # Discord channel name limit
+    return LOBBY_NAME_TEMPLATE.replace("{nick}", member.display_name)[:100]
 
-
+async def _update_all_lobby_names(guild: discord.Guild) -> None:
+    """Обновляет префиксы ├ и └ у всех лобби-каналов."""
+    lobbies = []
+    for user_id, channel_id in list(STORAGE.state.lobbies.items()):
+        channel = guild.get_channel(channel_id)
+        if isinstance(channel, discord.VoiceChannel):
+            nick = STORAGE.get_user_nick(int(user_id))
+            if not nick:
+                member = guild.get_member(int(user_id))
+                nick = member.display_name if member else "???"
+            lobbies.append((channel, nick))
+    
+    if not lobbies:
+        return
+    
+    total = len(lobbies)
+    for i, (channel, nick) in enumerate(lobbies):
+        if total == 1:
+            prefix = "└─ "
+        elif i == total - 1:
+            prefix = "└─ "
+        else:
+            prefix = "├─ "
+        
+        name = channel.name
+        for old_prefix in ["├─ ", "└─ "]:
+            if name.startswith(old_prefix):
+                name = name[len(old_prefix):]
+                break
+        
+        name = name.removeprefix("🎯 ").strip()
+        new_name = f"{prefix}🎯 Лобби ({nick})"[:100]
+        
+        if channel.name != new_name:
+            try:
+                await channel.edit(name=new_name)
+            except Exception as e:
+                log.warning("Failed to rename lobby %s: %s", channel.id, e)
+                
 async def _create_lobby(member: discord.Member) -> Optional[discord.VoiceChannel]:
     guild = member.guild
     hub = guild.get_channel(HUB_CHANNEL_ID)
@@ -86,26 +147,35 @@ async def _create_lobby(member: discord.Member) -> Optional[discord.VoiceChannel
         return None
 
     category = guild.get_channel(CATEGORY_ID) if CATEGORY_ID else hub.category
-    overwrites = {
-        member: discord.PermissionOverwrite(manage_channels=True, move_members=True),
-    }
+    nick = member.display_name
+    lobby_name = f"🎯 Лобби ({nick})"[:100]
+    
     channel = await guild.create_voice_channel(
-        name=_lobby_name(member),
+        name=lobby_name,
         category=category if isinstance(category, discord.CategoryChannel) else None,
-        overwrites=overwrites,
-        bitrate=hub.bitrate,
-        user_limit=hub.user_limit or 0,
+        bitrate=BITRATE,
+        user_limit=MAX_MEMBERS,
         reason=f"Hunt lobby for {member} ({member.id})",
     )
-    STORAGE.set_lobby(member.id, channel.id)
+    STORAGE.set_lobby(member.id, channel.id, nick=nick)
     log.info("Created lobby %s for %s", channel.id, member)
+    
+    # Обновляем все названия (├ └)
+    await _update_all_lobby_names(guild)
+    
+    # Перемещаем игрока в созданный канал
+    try:
+        await member.move_to(channel, reason="Hunt lobby spawn")
+    except discord.HTTPException as e:
+        log.warning("Failed to move %s to lobby: %s", member, e)
+    
     return channel
-
-
+    
 async def _delete_lobby_now(channel: discord.VoiceChannel) -> None:
     if channel.members:
-        return  # someone re-joined during the grace window
+        return
     owner_id = STORAGE.owner_of(channel.id)
+    guild = channel.guild
     try:
         await channel.delete(reason="Hunt lobby empty")
         log.info("Deleted empty lobby %s", channel.id)
@@ -116,7 +186,9 @@ async def _delete_lobby_now(channel: discord.VoiceChannel) -> None:
         return
     if owner_id is not None:
         STORAGE.clear_lobby(owner_id)
-
+    
+    # Обновляем оставшиеся лобби
+    await _update_all_lobby_names(guild)
 
 async def _schedule_delete(channel: discord.VoiceChannel) -> None:
     existing = _pending_delete.get(channel.id)
@@ -143,9 +215,22 @@ def _cancel_delete(channel_id: int) -> None:
 
 # ---------- Discord events ----------
 
+
 @bot.event
 async def on_ready():
     log.info("Logged in as %s (%s)", bot.user, bot.user.id if bot.user else "?")
+    
+    # Переименовываем hub-канал
+    guild = bot.get_guild(GUILD_ID)
+    if guild:
+        hub = guild.get_channel(HUB_CHANNEL_ID)
+        if hub and hub.name != HUB_CHANNEL_NAME:
+            try:
+                await hub.edit(name=HUB_CHANNEL_NAME)
+                log.info("Hub renamed to: %s", HUB_CHANNEL_NAME)
+            except Exception as e:
+                log.warning("Failed to rename hub: %s", e)
+    
     try:
         guild = discord.Object(id=GUILD_ID)
         bot.tree.copy_global_to(guild=guild)
@@ -153,7 +238,6 @@ async def on_ready():
         log.info("Synced %d guild commands", len(synced))
     except Exception as e:
         log.exception("Slash command sync failed: %s", e)
-
 
 @bot.event
 async def on_voice_state_update(
@@ -233,7 +317,7 @@ async def setcode_cmd(interaction: discord.Interaction, code: str):
             ephemeral=True,
         )
         return
-    ok = await _set_voice_status(channel_id, f"Код лобби: {code}")
+    ok = await _set_voice_status(channel_id, LOBBY_STATUS_TEMPLATE.format(code=code))
     await interaction.response.send_message(
         f"{'Готово' if ok else 'Не удалось'}: код `{code}`.", ephemeral=True
     )
@@ -275,7 +359,7 @@ async def http_post_code(request: web.Request) -> web.Response:
     if not channel_id:
         return web.json_response({"error": "no active lobby"}, status=409)
 
-    ok = await _set_voice_status(channel_id, f"Код лобби: {code}")
+    ok = await _set_voice_status(channel_id, LOBBY_STATUS_TEMPLATE.format(code=code))
     if not ok:
         return web.json_response({"error": "discord rejected status update"}, status=502)
     return web.json_response({"ok": True, "channel_id": channel_id, "code": code})

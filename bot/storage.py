@@ -61,9 +61,13 @@ class Storage:
                     return int(uid)
             return None
 
-    def set_lobby(self, user_id: int, channel_id: int) -> None:
-        with _LOCK:
-            self.state.lobbies[str(user_id)] = int(channel_id)
+    def set_lobby(self, user_id: int, channel_id: int, nick: str = None):
+        with _LOCK:                       # ← 4 пробела
+            self.state.lobbies[str(user_id)] = channel_id
+            if nick:
+                if not hasattr(self.state, 'nicks'):
+                    self.state.nicks = {}
+                self.state.nicks[str(user_id)] = nick
             self._save()
 
     def get_lobby(self, user_id: int) -> Optional[int]:
@@ -82,3 +86,9 @@ class Storage:
                 if int(cid) == int(channel_id):
                     return int(uid)
             return None
+
+    def get_user_nick(self, user_id: int) -> Optional[str]:
+        """Возвращает ник пользователя сохранённый в лобби."""
+        with _LOCK:
+            nicks = getattr(self.state, 'nicks', {})
+            return nicks.get(str(user_id))
